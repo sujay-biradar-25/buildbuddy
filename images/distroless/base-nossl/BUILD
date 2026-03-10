@@ -2,8 +2,8 @@
 
 load("@rules_distroless//distroless:defs.bzl", "flatten")
 load("@rules_img//img:image.bzl", "image_index", "image_manifest")
-load("@rules_img//img:load.bzl", "image_load")
 load("@rules_img//img:layer.bzl", "layer_from_tar")
+load("@rules_img//img:load.bzl", "image_load")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -30,13 +30,6 @@ package(default_visibility = ["//visibility:public"])
 [
     layer_from_tar(
         name = "layer_%s" % arch,
-        target_compatible_with = [
-            "@platforms//os:linux",
-            "@platforms//cpu:%s" % {
-                "amd64": "x86_64",
-                "arm64": "aarch64",
-            }[arch],
-        ],
         src = "tar_%s" % arch,
         annotations = {
             "org.opencontainers.image.title": "libc (debian13)",
@@ -46,6 +39,13 @@ package(default_visibility = ["//visibility:public"])
             "org.opencontainers.image.vendor": "Buildbuddy",
         },
         compress = "gzip",
+        target_compatible_with = [
+            "@platforms//os:linux",
+            "@platforms//cpu:%s" % {
+                "amd64": "x86_64",
+                "arm64": "aarch64",
+            }[arch],
+        ],
     )
     for arch in [
         "amd64",

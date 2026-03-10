@@ -76,13 +76,6 @@ cacerts(
 [
     layer_from_tar(
         name = "layer_%s" % arch,
-        target_compatible_with = [
-            "@platforms//os:linux",
-            "@platforms//cpu:%s" % {
-                "amd64": "x86_64",
-                "arm64": "aarch64",
-            }[arch],
-        ],
         src = "tar_%s" % arch,
         annotations = {
             "org.opencontainers.image.title": "Distroless static (debian13)",
@@ -92,6 +85,13 @@ cacerts(
             "org.opencontainers.image.vendor": "Buildbuddy",
         },
         compress = "gzip",
+        target_compatible_with = [
+            "@platforms//os:linux",
+            "@platforms//cpu:%s" % {
+                "amd64": "x86_64",
+                "arm64": "aarch64",
+            }[arch],
+        ],
     )
     for arch in [
         "amd64",
