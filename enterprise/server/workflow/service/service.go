@@ -1524,7 +1524,15 @@ func (ws *workflowService) attemptExecuteWorkflowAction(ctx context.Context, key
 		headerEnv := []*repb.Command_EnvironmentVariable{
 			{Name: ci_runner_env.BuildBuddyAPIKeyEnvVarName, Value: key.Value},
 			{Name: "REPO_USER", Value: wf.Username},
-			{Name: "REPO_TOKEN", Value: wf.AccessToken},
+		}
+		// For repository-backed workflows, the scheduler injects a fresh git token
+		// when the task is leased by an executor. Keep legacy workflows on the old
+		// behavior since they may not have a GitRepository row to re-mint from.
+		if wf.GitRepository == nil {
+			headerEnv = append(headerEnv, &repb.Command_EnvironmentVariable{
+				Name:  "REPO_TOKEN",
+				Value: wf.AccessToken,
+			})
 		}
 		execCtx = withEnvOverrides(execCtx, headerEnv)
 	}

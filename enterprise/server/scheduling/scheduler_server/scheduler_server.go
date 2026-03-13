@@ -16,17 +16,21 @@ import (
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/experiments"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/remote_execution/action_merger"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/tasksize"
+	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/ci_runner_env"
 	"github.com/buildbuddy-io/buildbuddy/enterprise/server/util/ci_runner_util"
 	"github.com/buildbuddy-io/buildbuddy/server/environment"
 	"github.com/buildbuddy-io/buildbuddy/server/interfaces"
 	"github.com/buildbuddy-io/buildbuddy/server/metrics"
 	"github.com/buildbuddy-io/buildbuddy/server/real_environment"
 	"github.com/buildbuddy-io/buildbuddy/server/resources"
+	"github.com/buildbuddy-io/buildbuddy/server/tables"
 	"github.com/buildbuddy-io/buildbuddy/server/util/alert"
 	"github.com/buildbuddy-io/buildbuddy/server/util/authutil"
 	"github.com/buildbuddy-io/buildbuddy/server/util/background"
 	"github.com/buildbuddy-io/buildbuddy/server/util/bazel_request"
+	"github.com/buildbuddy-io/buildbuddy/server/util/db"
 	"github.com/buildbuddy-io/buildbuddy/server/util/error_util"
+	gitutil "github.com/buildbuddy-io/buildbuddy/server/util/git"
 	"github.com/buildbuddy-io/buildbuddy/server/util/grpc_client"
 	"github.com/buildbuddy-io/buildbuddy/server/util/log"
 	"github.com/buildbuddy-io/buildbuddy/server/util/perms"
@@ -1949,6 +1953,10 @@ func (s *SchedulerServer) LeaseTask(stream scpb.Scheduler_LeaseTaskServer) error
 				}
 			}
 			task.serializedTask = s.modifyTaskForExperiments(ctx, req.GetExecutorHostname(), task.serializedTask)
+			task.serializedTask, err = s.refreshWorkflowGitToken(ctx, task.serializedTask, task.metadata.GetTaskGroupId())
+			if err != nil {
+				return err
+			}
 
 			// Prometheus: observe queue wait time.
 			ageInMillis := time.Since(task.queuedTimestamp).Milliseconds()
@@ -2584,6 +2592,189 @@ func (s *SchedulerServer) GetExecutionNodes(ctx context.Context, req *scpb.GetEx
 		Executor:                    executors,
 		UserOwnedExecutorsSupported: userOwnedExecutorsEnabled,
 	}, nil
+}
+
+func (s *SchedulerServer) refreshWorkflowGitToken(ctx context.Context, serializedTask []byte, groupID string) ([]byte, error) {
+	task := &repb.ExecutionTask{}
+	if err := proto.Unmarshal(serializedTask, task); err != nil {
+		return nil, status.InternalErrorf("failed to unmarshal ExecutionTask: %s", err)
+	}
+	if !isWorkflowExecutionTask(task) {
+		return serializedTask, nil
+	}
+	// Untrusted workflows should never receive repo credentials.
+	if !hasEnvOverride(task, ci_runner_env.BuildBuddyAPIKeyEnvVarName) {
+		return serializedTask, nil
+	}
+	// Legacy workflows still embed REPO_TOKEN from the app server.
+	if hasEnvOverride(task, "REPO_TOKEN") {
+		return serializedTask, nil
+	}
+
+	repoURL, err := workflowBaseRepoURL(task.GetCommand().GetArguments())
+	if err != nil {
+		return nil, err
+	}
+	token, err := s.getWorkflowGitToken(ctx, groupID, repoURL)
+	if err != nil {
+		return nil, status.WrapError(err, "failed to refresh workflow git token")
+	}
+	upsertEnvOverride(task, "REPO_TOKEN", token)
+	updatedTask, err := proto.Marshal(task)
+	if err != nil {
+		return nil, status.InternalErrorf("failed to marshal refreshed ExecutionTask: %s", err)
+	}
+	return updatedTask, nil
+}
+
+func (s *SchedulerServer) getWorkflowGitToken(ctx context.Context, groupID, repoURL string) (string, error) {
+	if groupID == "" {
+		return "", status.FailedPreconditionError("cannot refresh workflow git token: missing task group ID")
+	}
+	if s.env.GetDBHandle() == nil {
+		return "", status.FailedPreconditionError("database not configured")
+	}
+	gh := s.env.GetGitHubAppService()
+	if gh == nil {
+		return "", status.FailedPreconditionError("GitHub app service not configured")
+	}
+
+	normalizedRepoURL, err := gitutil.NormalizeRepoURL(repoURL)
+	if err != nil {
+		return "", status.WrapError(err, "normalize repo URL")
+	}
+	ghRepoURL, err := gitutil.ParseGitHubRepoURL(normalizedRepoURL.String())
+	if err != nil {
+		return "", status.WrapError(err, "parse github repo URL")
+	}
+
+	app, err := gh.GetGitHubAppForOwner(ctx, ghRepoURL.Owner)
+	if err != nil {
+		return "", err
+	}
+
+	repo := &tables.GitRepository{}
+	err = s.env.GetDBHandle().NewQuery(ctx, "scheduler_get_repo_for_workflow_token").Raw(`
+		SELECT *
+		FROM "GitRepositories"
+		WHERE group_id = ?
+		AND repo_url = ?
+	`, groupID, normalizedRepoURL.String()).Take(repo)
+	if err != nil {
+		if db.IsRecordNotFound(err) {
+			return "", status.NotFoundErrorf("repository %q is not linked to group %q", normalizedRepoURL.String(), groupID)
+		}
+		return "", status.InternalErrorf("failed to look up repository %q: %s", normalizedRepoURL.String(), err)
+	}
+
+	return app.GetRepositoryInstallationToken(ctx, repo)
+}
+
+func isWorkflowExecutionTask(task *repb.ExecutionTask) bool {
+	if platform.FindEffectiveValue(task, platform.WorkflowIDPropertyName) == "" {
+		return false
+	}
+	args := task.GetCommand().GetArguments()
+	return len(args) > 0 && filepathBase(args[0]) == ci_runner_util.ExecutableName
+}
+
+func workflowBaseRepoURL(args []string) (string, error) {
+	pushedRepoURL, _ := commandArgValue(args, "--pushed_repo_url")
+	targetRepoURL, _ := commandArgValue(args, "--target_repo_url")
+	if targetRepoURL != "" && targetRepoURL != pushedRepoURL {
+		return targetRepoURL, nil
+	}
+	if pushedRepoURL != "" {
+		return pushedRepoURL, nil
+	}
+	if targetRepoURL != "" {
+		return targetRepoURL, nil
+	}
+	return "", status.FailedPreconditionError("cannot refresh workflow git token: missing pushed/target repo URL")
+}
+
+func commandArgValue(args []string, name string) (string, bool) {
+	for i, arg := range args {
+		if arg == name && i+1 < len(args) {
+			return args[i+1], true
+		}
+		prefix := name + "="
+		if strings.HasPrefix(arg, prefix) {
+			return strings.TrimPrefix(arg, prefix), true
+		}
+	}
+	return "", false
+}
+
+func hasEnvOverride(task *repb.ExecutionTask, key string) bool {
+	prop := envOverridesProperty(task)
+	if prop == nil {
+		return false
+	}
+	for _, assignment := range strings.Split(prop.GetValue(), ",") {
+		k, _, ok := strings.Cut(strings.TrimSpace(assignment), "=")
+		if ok && k == key {
+			return true
+		}
+	}
+	return false
+}
+
+func upsertEnvOverride(task *repb.ExecutionTask, key, value string) {
+	prop := envOverridesProperty(task)
+	if prop == nil {
+		if task.PlatformOverrides == nil {
+			task.PlatformOverrides = &repb.Platform{}
+		}
+		prop = &repb.Platform_Property{Name: platform.EnvOverridesPropertyName}
+		task.PlatformOverrides.Properties = append(task.PlatformOverrides.Properties, prop)
+	}
+
+	assignments := []string{}
+	if prop.GetValue() != "" {
+		assignments = strings.Split(prop.GetValue(), ",")
+	}
+
+	updated := make([]string, 0, len(assignments)+1)
+	inserted := false
+	for _, assignment := range assignments {
+		assignment = strings.TrimSpace(assignment)
+		if assignment == "" {
+			continue
+		}
+		k, _, ok := strings.Cut(assignment, "=")
+		if ok && k == key {
+			if !inserted {
+				updated = append(updated, key+"="+value)
+				inserted = true
+			}
+			continue
+		}
+		updated = append(updated, assignment)
+	}
+	if !inserted {
+		updated = append(updated, key+"="+value)
+	}
+	prop.Value = strings.Join(updated, ",")
+}
+
+func envOverridesProperty(task *repb.ExecutionTask) *repb.Platform_Property {
+	if task.GetPlatformOverrides() == nil {
+		return nil
+	}
+	for _, prop := range task.GetPlatformOverrides().GetProperties() {
+		if strings.EqualFold(prop.GetName(), platform.EnvOverridesPropertyName) {
+			return prop
+		}
+	}
+	return nil
+}
+
+func filepathBase(path string) string {
+	if idx := strings.LastIndex(path, "/"); idx >= 0 {
+		return path[idx+1:]
+	}
+	return path
 }
 
 func errTaskSizeTooLarge(pool, os, arch string, size *scpb.TaskSize) error {

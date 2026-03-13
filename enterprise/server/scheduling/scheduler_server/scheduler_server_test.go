@@ -1150,3 +1150,47 @@ func TestGetExecutionNodes(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkflowBaseRepoURL_PrefersTargetForForks(t *testing.T) {
+	repoURL, err := workflowBaseRepoURL([]string{
+		"./buildbuddy_ci_runner",
+		"--pushed_repo_url=https://github.com/fork/repo",
+		"--target_repo_url=https://github.com/acme/repo",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "https://github.com/acme/repo", repoURL)
+}
+
+func TestWorkflowBaseRepoURL_FallsBackToPushedRepo(t *testing.T) {
+	repoURL, err := workflowBaseRepoURL([]string{
+		"./buildbuddy_ci_runner",
+		"--pushed_repo_url=https://github.com/acme/repo",
+		"--target_repo_url=https://github.com/acme/repo",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "https://github.com/acme/repo", repoURL)
+}
+
+func TestUpsertEnvOverride_UpdatesExistingValue(t *testing.T) {
+	task := &repb.ExecutionTask{
+		PlatformOverrides: &repb.Platform{
+			Properties: []*repb.Platform_Property{
+				{Name: platform.EnvOverridesPropertyName, Value: "A=1,REPO_TOKEN=old,REPO_USER=x"},
+			},
+		},
+	}
+	upsertEnvOverride(task, "REPO_TOKEN", "new")
+	require.Equal(t, "A=1,REPO_TOKEN=new,REPO_USER=x", envOverridesProperty(task).GetValue())
+}
+
+func TestUpsertEnvOverride_AppendsMissingValue(t *testing.T) {
+	task := &repb.ExecutionTask{
+		PlatformOverrides: &repb.Platform{
+			Properties: []*repb.Platform_Property{
+				{Name: platform.EnvOverridesPropertyName, Value: "A=1"},
+			},
+		},
+	}
+	upsertEnvOverride(task, "REPO_TOKEN", "new")
+	require.Equal(t, "A=1,REPO_TOKEN=new", envOverridesProperty(task).GetValue())
+}
