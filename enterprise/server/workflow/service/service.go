@@ -656,6 +656,7 @@ func (ws *workflowService) getRepositoryWorkflow(ctx context.Context, groupID st
 		}
 		return nil, status.InternalErrorf("failed to look up repo %q: %s", repoURL, err)
 	}
+	// TODO: Do I still need to mint a token here?
 	token, err := app.GetRepositoryInstallationToken(ctx, gitRepository)
 	if err != nil {
 		return nil, err
@@ -1520,6 +1521,7 @@ func (ws *workflowService) attemptExecuteWorkflowAction(ctx context.Context, key
 	if err != nil {
 		return "", err
 	}
+
 	if isTrusted {
 		headerEnv := []*repb.Command_EnvironmentVariable{
 			{Name: ci_runner_env.BuildBuddyAPIKeyEnvVarName, Value: key.Value},
@@ -1527,7 +1529,7 @@ func (ws *workflowService) attemptExecuteWorkflowAction(ctx context.Context, key
 		}
 		// For repository-backed workflows, the scheduler injects a fresh git token
 		// when the task is leased by an executor. Keep legacy workflows on the old
-		// behavior since they may not have a GitRepository row to re-mint from.
+		// behavior.
 		if wf.GitRepository == nil {
 			headerEnv = append(headerEnv, &repb.Command_EnvironmentVariable{
 				Name:  "REPO_TOKEN",

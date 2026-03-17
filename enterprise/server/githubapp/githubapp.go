@@ -2803,3 +2803,48 @@ func issueToPullRequestProto(i *searchPR, requestedUser string) *ghpb.PullReques
 	}
 	return p
 }
+
+func GetTokenForRepo(ctx context.Context, env environment.Env, groupID, repoURL string) (string, error) {
+	if env.GetDBHandle() == nil {
+		return "", status.FailedPreconditionError("database not configured")
+	}
+	if env.GetGitHubAppService() == nil {
+		return "", status.FailedPreconditionError("GitHub app service not configured")
+	}
+	if repoURL == "" {
+		return "", status.FailedPreconditionError("missing repo URL")
+	}
+	if groupID == "" {
+		return "", status.FailedPreconditionError("missing group ID")
+	}
+
+	normalizedRepoURL, err := gitutil.NormalizeRepoURL(repoURL)
+	if err != nil {
+		return "", status.WrapError(err, "normalize repo URL")
+	}
+	parsedRepoURL, err := gitutil.ParseGitHubRepoURL(normalizedRepoURL.String())
+	if err != nil {
+		return "", status.WrapError(err, "parse github repo URL")
+	}
+
+	app, err := env.GetGitHubAppService().GetGitHubAppForOwner(ctx, parsedRepoURL.Owner)
+	if err != nil {
+		return "", status.WrapErrorf(err, "get GitHub app for owner %s", parsedRepoURL.Owner)
+	}
+
+	repo := &tables.GitRepository{}
+	err = env.GetDBHandle().NewQuery(ctx, "get_token_for_repo").Raw(`
+		SELECT *
+		FROM "GitRepositories"
+		WHERE group_id = ?
+		AND repo_url = ?
+	`, groupID, normalizedRepoURL.String()).Take(repo)
+	if err != nil {
+		if db.IsRecordNotFound(err) {
+			return "", status.NotFoundErrorf("repository %q is not linked to group %q", normalizedRepoURL.String(), groupID)
+		}
+		return "", status.InternalErrorf("failed to look up repository %q: %s", normalizedRepoURL.String(), err)
+	}
+
+	return app.GetRepositoryInstallationToken(ctx, repo)
+}
